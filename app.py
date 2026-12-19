@@ -14,14 +14,15 @@ import io
 import time
 import streamlit as st
 import pandas as pd
+from typing import Callable, cast
 
 from src.models.entities import SchedulingProblem
 from src.models.schedule import Timetable, ScheduledSession
 from src.data.loaders import load_timetable_csv
 from src.data.validation import validate_timetable_input
-from src.csp.sessions import expand_sessions
+from src.csp.sessions import SchedulingSession, expand_sessions
 from src.csp.domains import generate_domains
-from src.ui.styles import apply_academic_theme, render_badge
+from src.ui.styles import apply_academic_theme
 from src.ui.state import (
     init_session_state,
     set_loaded_dataset,
@@ -96,12 +97,23 @@ with col_template:
 # Handle Data Ingestion
 if uploaded_file is not None:
     try:
-        problem, prep_report = load_timetable_csv(uploaded_file, return_report=True)
+        loaded_problem, prep_report = load_timetable_csv(
+            uploaded_file,
+            return_report=True,
+        )
+        if loaded_problem is None:
+            raise ValueError("The uploaded CSV did not produce a scheduling problem.")
         if hasattr(uploaded_file, "seek"):
             uploaded_file.seek(0)
         raw_df = pd.read_csv(uploaded_file, dtype=str)
-        val_errors = validate_timetable_input(problem)
-        set_loaded_dataset(problem, raw_df, prep_report, val_errors, uploaded_file.name)
+        val_errors = validate_timetable_input(loaded_problem)
+        set_loaded_dataset(
+            loaded_problem,
+            raw_df,
+            prep_report,
+            val_errors,
+            uploaded_file.name,
+        )
         st.markdown(
             f"""
             <div class="academic-alert academic-alert-success">
@@ -231,7 +243,7 @@ if generate_clicked:
         )
     else:
         try:
-            sessions = expand_sessions(problem)
+            sessions: list[SchedulingSession] = expand_sessions(problem)
             domains = generate_domains(problem, sessions)
             empty_domains = [s.id for s in sessions if len(domains.get(s.id, [])) == 0]
 
@@ -262,13 +274,28 @@ if generate_clicked:
                     start_time = time.perf_counter()
                     mod = importlib.import_module(algo_info["module"])
                     solve_func = getattr(mod, "solve", None) or getattr(mod, "solve_timetable", None)
+                    if not callable(solve_func):
+                        raise RuntimeError(
+                            f"{algo_info['name']} does not expose a callable solve function."
+                        )
 
+                    solve_func = cast(
+                        Callable[
+                            ...,
+                            tuple[Timetable | None, dict[str, object]],
+                        ],
+                        solve_func,
+                    )
                     timetable, metrics = solve_func(
                         problem,
                         time_limit=15,
                         max_iterations=5000,
                         seed=42,
                     )
+                    if timetable is not None and not isinstance(timetable, Timetable):
+                        raise TypeError(
+                            "Solver returned an invalid timetable object."
+                        )
                     runtime = time.perf_counter() - start_time
 
                     result_payload = {
